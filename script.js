@@ -5,41 +5,56 @@ const asValueEl = document.getElementById('as-value');
 const gameOverScreen = document.getElementById('game-over-screen');
 const failReasonEl = document.getElementById('fail-reason');
 const missedCsEl = document.getElementById('missed-cs');
+const runTimerEl = document.getElementById('run-timer');
+const topScoreListEl = document.getElementById('top-score-list');
 
-// Ayarlar Elementleri
-const settingsModal = document.getElementById('settings-modal');
-const keyBindBtn = document.getElementById('key-bind-btn');
-const keyBindMsg = document.getElementById('key-bind-msg');
 const currentKeyDisplay = document.getElementById('current-key-display');
 
-// Canvas Boyutlandırma
+// Canvas BoyutlandÄ±rma
+let scaleFactor = 1;
 function resizeCanvas() {
     canvas.width = window.innerWidth;
     canvas.height = window.innerHeight;
+    // Referans Ã§Ã¶zÃ¼nÃ¼rlÃ¼k 1920x1080 baz alÄ±narak Ã¶lÃ§ekleme
+    scaleFactor = Math.min(canvas.width / 1920, canvas.height / 1080) * 1.5;
+    if (scaleFactor < 0.8) scaleFactor = 0.8; // Ã‡ok kÃ¼Ã§Ã¼k ekranlarda aÅŸÄ±rÄ± daralmasÄ±n
 }
 window.addEventListener('resize', resizeCanvas);
 resizeCanvas();
 
-// Oyun Değişkenleri
+// Oyun DeÄŸiÅŸkenleri
 let gameRunning = true;
 let score = 0;
 let missedCS = 0;
-const MAX_MISSED_CS = 3; // 2 hak (3.de biter)
+const MAX_MISSED_CS = 3;
+const LIFE_LOSS_COOLDOWN_MS = 10000;
+let nextLifeLossAt = 0;
+let runElapsedMs = 0;
+let shootvivalRunFinalized = false;
 let lastSpawnTime = 0; 
-let spawnInterval = 25000; // 25 saniyede bir yeni dalga (Daha yavaş)
+let spawnInterval = 25000; // 25 saniyede bir yeni dalga (Daha yavas)
+const SCOREBOARD_STORAGE_KEY = 'shootvival_top5_v1';
+const SCOREBOARD_LIMIT = 5;
+const PLAYER_NAME_STORAGE_KEY = 'shootvival_player_name_v1';
+const DEFAULT_PLAYER_NAME = 'Oyuncu';
+const AHRI_ORB_SPEED = 920; // onceki 950'den cok hafif nerf
+const EZREAL_MIN_SPAWN_DISTANCE = 380; // player'a minimum uzaklik
+let playerDisplayName = DEFAULT_PLAYER_NAME;
+let hasAskedPlayerName = false;
 
-// Tuş Ayarları
+// TuÅŸ AyarlarÄ±
 let attackKey = 'KeyA'; 
 let attackKeyDisplay = 'A';
 let isBindingKey = false;
 let isAttackMode = false;
 
 const SPEEDS = {
-    player: 250,
-    minion: 2.2,
-    ezrealQ: 12,
-    ezrealW: 10,
-    caitlynQ: 10
+    player: 300,
+    minion: 130,
+    ezrealQ: 750, // 650 -> 750 (BufflandÄ± ama eski OP hali deÄŸil)
+    ezrealW: 800,
+    caitlynQ: 800,
+    basicAttack: 1200 
 };
 
 let lastFrameTime = performance.now();
@@ -60,6 +75,7 @@ let svMinionSpawnAt = 0;
 let svFioraSpawnAt = 0;
 let svEzrealSpawnAt = 0;
 let svAhriSpawnAt = 0;
+let svBrandSpawnAt = 0; // Brand spawn zamanlayÄ±cÄ±sÄ±
 let svCenter = { x: 0, y: 0 };
 const svAttackerOwner = { sv: true };
 const SV_LEVELS = [
@@ -68,37 +84,203 @@ const SV_LEVELS = [
         fioraInterval: 14000, 
         ezrealInterval: 6000,
         ahriInterval: 9000,
-        minionSpeed: 1.1, 
-        fioraSpeed: 0.8,
-        ahriSpeed: 1.2,
-        playAreaRadius: 350,
-        reactionDelay: 1000 // Level 1: 1 saniye reaksiyon süresi
+        minionSpeed: 70, // Pixels/second
+        fioraSpeed: 50,
+        ahriSpeed: 80,
+        playAreaRadius: 350 * scaleFactor,
+        reactionDelay: 1000 
     },
     { 
         minionInterval: 3000, 
         fioraInterval: 10000, 
         ezrealInterval: 4500,
         ahriInterval: 7000,
-        minionSpeed: 1.4, 
-        fioraSpeed: 1.1,
-        ahriSpeed: 1.5,
-        playAreaRadius: 380,
-        reactionDelay: 750 // Level 2: 0.75 saniye
+        minionSpeed: 90, 
+        fioraSpeed: 70,
+        ahriSpeed: 100,
+        playAreaRadius: 380 * scaleFactor,
+        reactionDelay: 750 
     },
     { 
-        minionInterval: 2200, 
+        minionInterval: 2800, // 2200 -> 2800 nerf
         fioraInterval: 7000, 
         ezrealInterval: 3000,
         ahriInterval: 5000,
-        minionSpeed: 1.9, 
-        fioraSpeed: 1.5,
-        ahriSpeed: 2.0,
-        playAreaRadius: 420,
-        reactionDelay: 500 // Level 3: 0.5 saniye
+        brandInterval: 8000, // Brand W aralÄ±ÄŸÄ±
+        minionSpeed: 120, 
+        fioraSpeed: 100,
+        ahriSpeed: 130,
+        playAreaRadius: 420 * scaleFactor,
+        reactionDelay: 500 
     }
 ];
 
-// Yardımcı Fonksiyonlar
+// Yardimci Fonksiyonlar
+function formatRunTime(ms) {
+    const safeMs = Math.max(0, Math.floor(ms));
+    const minutes = Math.floor(safeMs / 60000);
+    const seconds = Math.floor((safeMs % 60000) / 1000);
+    const millis = safeMs % 1000;
+    return `${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}.${String(millis).padStart(3, '0')}`;
+}
+
+function updateRunTimerDisplay(now = performance.now()) {
+    if (!runTimerEl) return;
+    if (SHOOTVIVAL && gameRunning && levelStartTime > 0) {
+        runElapsedMs = Math.max(0, now - levelStartTime);
+    }
+    runTimerEl.innerText = `Sure: ${formatRunTime(runElapsedMs)}`;
+}
+
+function getRemainingLives() {
+    return Math.max(0, MAX_MISSED_CS - missedCS);
+}
+
+function updateLivesDisplay() {
+    if (missedCsEl) missedCsEl.innerText = getRemainingLives();
+}
+
+function sanitizeName(rawName) {
+    const name = String(rawName || '').trim().slice(0, 20);
+    return name || DEFAULT_PLAYER_NAME;
+}
+
+function loadPlayerName() {
+    try {
+        const stored = localStorage.getItem(PLAYER_NAME_STORAGE_KEY);
+        return sanitizeName(stored);
+    } catch {
+        return DEFAULT_PLAYER_NAME;
+    }
+}
+
+function savePlayerName(name) {
+    try {
+        localStorage.setItem(PLAYER_NAME_STORAGE_KEY, sanitizeName(name));
+    } catch {
+        // ignore storage errors
+    }
+}
+
+function ensurePlayerName() {
+    if (hasAskedPlayerName) return;
+    if (playerDisplayName && playerDisplayName !== DEFAULT_PLAYER_NAME) {
+        hasAskedPlayerName = true;
+        return;
+    }
+    const inputName = window.prompt('Oyuncu adini gir:', playerDisplayName || DEFAULT_PLAYER_NAME);
+    playerDisplayName = sanitizeName(inputName);
+    savePlayerName(playerDisplayName);
+    hasAskedPlayerName = true;
+}
+
+function escapeHtml(text) {
+    return String(text)
+        .replaceAll('&', '&amp;')
+        .replaceAll('<', '&lt;')
+        .replaceAll('>', '&gt;')
+        .replaceAll('\"', '&quot;')
+        .replaceAll('\'', '&#39;');
+}
+
+function loadGlobalScoreboard() {
+    try {
+        const raw = localStorage.getItem(SCOREBOARD_STORAGE_KEY);
+        if (!raw) return [];
+        const parsed = JSON.parse(raw);
+        if (!Array.isArray(parsed)) return [];
+        return parsed
+            .map(entry => ({
+                name: sanitizeName(entry.name),
+                timeMs: Number(entry.timeMs) || 0,
+                score: Number(entry.score) || 0,
+                level: Number(entry.level) || 1,
+                createdAt: Number(entry.createdAt) || Date.now()
+            }))
+            .sort((a, b) => (b.timeMs - a.timeMs) || (b.score - a.score) || (a.createdAt - b.createdAt))
+            .slice(0, SCOREBOARD_LIMIT);
+    } catch {
+        return [];
+    }
+}
+
+function saveGlobalScoreboard(entries) {
+    try {
+        localStorage.setItem(SCOREBOARD_STORAGE_KEY, JSON.stringify(entries.slice(0, SCOREBOARD_LIMIT)));
+    } catch {
+        // ignore storage errors (private mode / quota)
+    }
+}
+
+function renderGlobalScoreboard() {
+    if (!topScoreListEl) return;
+    const entries = loadGlobalScoreboard();
+    if (!entries.length) {
+        topScoreListEl.innerHTML = '<li>Henuz skor yok</li>';
+        return;
+    }
+
+    topScoreListEl.innerHTML = entries
+        .map((entry, idx) => `<li>#${idx + 1} ${escapeHtml(entry.name)} - ${formatRunTime(entry.timeMs)} (Skor: ${entry.score}, L${entry.level})</li>`)
+        .join('');
+}
+
+function maybeStoreRunInScoreboard() {
+    const entries = loadGlobalScoreboard();
+    const candidate = {
+        name: playerDisplayName,
+        timeMs: runElapsedMs,
+        score,
+        level,
+        createdAt: Date.now()
+    };
+
+    const minEntry = entries[entries.length - 1];
+    const qualifies =
+        entries.length < SCOREBOARD_LIMIT ||
+        candidate.timeMs > (minEntry?.timeMs || 0) ||
+        (candidate.timeMs === (minEntry?.timeMs || 0) && candidate.score > (minEntry?.score || 0));
+
+    if (!qualifies) {
+        renderGlobalScoreboard();
+        return;
+    }
+
+    entries.push(candidate);
+    entries.sort((a, b) => (b.timeMs - a.timeMs) || (b.score - a.score) || (a.createdAt - b.createdAt));
+    saveGlobalScoreboard(entries);
+    renderGlobalScoreboard();
+}
+
+function finalizeShootvivalRun(reason, now = performance.now()) {
+    if (shootvivalRunFinalized) return;
+    shootvivalRunFinalized = true;
+    runElapsedMs = Math.max(0, now - levelStartTime);
+    updateRunTimerDisplay(now);
+    maybeStoreRunInScoreboard();
+
+    failReasonEl.innerText = `${reason} Dayanma suresi: ${formatRunTime(runElapsedMs)}`;
+    gameOverScreen.classList.remove('hidden');
+    gameRunning = false;
+}
+
+function applyShootvivalPlayerDamage(damage, now = performance.now()) {
+    if (!gameRunning) return;
+    player.health = Math.max(0, player.health - damage);
+    spawnBurst(player.x, player.y, '#e74c3c', 12, 1, 3.2, 0.45, 0.95, 2, 4);
+
+    if (now >= nextLifeLossAt) {
+        missedCS++;
+        updateLivesDisplay();
+        nextLifeLossAt = now + LIFE_LOSS_COOLDOWN_MS;
+        spawnBurst(player.x, player.y, '#ff4d4d', 18, 1.3, 4.2, 0.5, 1.2, 2, 6);
+    }
+
+    if (missedCS >= MAX_MISSED_CS || player.health <= 0) {
+        finalizeShootvivalRun('Vuruldun!', now);
+    }
+}
+
 function getDistance(x1, y1, x2, y2) {
     return Math.hypot(x2 - x1, y2 - y1);
 }
@@ -185,11 +367,11 @@ class Particle {
         this.active = true;
     }
     update(delta) {
-        const moveStep = this.speed * (delta * 60);
+        const moveStep = this.speed * delta;
         this.x += Math.cos(this.angle) * moveStep;
         this.y += Math.sin(this.angle) * moveStep;
-        this.life -= 0.02 * (delta * 60);
-        this.size = Math.max(0, this.size - (this.shrink * (delta * 60)));
+        this.life -= 1.2 * delta; // Adjusted life decay
+        this.size = Math.max(0, this.size - (this.shrink * 60 * delta));
         if (this.life <= 0 || this.size <= 0) this.active = false;
     }
     draw() {
@@ -216,7 +398,7 @@ class Projectile {
         this.type = type;
         this.owner = owner;
         this.isSkillshot = ['ezrealQ', 'ezrealW', 'caitlynQ', 'ezrealE', 'orb'].includes(type);
-        this.pierce = type === 'caitlynQ' || type === 'ezrealW' || type === 'orb'; // W ve Orb geçmeli
+        this.pierce = type === 'caitlynQ' || type === 'ezrealW' || type === 'orb'; // W ve Orb geÃ§meli
         this.hitTargets = new Set();
         this.angle = 0;
         this.vx = 0;
@@ -253,15 +435,15 @@ class Projectile {
                 return;
             }
             const angle = Math.atan2(this.target.y - this.y, this.target.x - this.x);
-            // Delta time ile hareket
-            const moveStep = this.speed * (delta * 60); // 60 FPS baz alınarak ayarlandı
+            // Delta time ile hareket (Pixels per second)
+            const moveStep = this.speed * delta; 
             this.x += Math.cos(angle) * moveStep;
             this.y += Math.sin(angle) * moveStep;
         } else {
             // Skillshot
             // Delta time ile hareket
-            const moveStepX = this.vx * (delta * 60);
-            const moveStepY = this.vy * (delta * 60);
+            const moveStepX = this.vx * delta;
+            const moveStepY = this.vy * delta;
             this.x += moveStepX;
             this.y += moveStepY;
 
@@ -269,10 +451,10 @@ class Projectile {
                 this.traveled += Math.hypot(moveStepX, moveStepY);
                 if (this.phase === 'out' && this.traveled >= this.maxTravel) {
                     this.vx *= -1;
-                    this.vy *= -1; // Basit dönüş
+                    this.vy *= -1; // Basit dÃ¶nÃ¼ÅŸ
                     this.phase = 'back';
                 } else if (this.phase === 'back') {
-                    // Başlangıç noktasına dönünce yok ol
+                    // BaÅŸlangÄ±Ã§ noktasÄ±na dÃ¶nÃ¼nce yok ol
                     const dBack = Math.hypot(this.x - (this.originX || 0), this.y - (this.originY || 0));
                     if (dBack < 20 || this.traveled > this.maxTravel * 2.2) this.active = false;
                 }
@@ -328,8 +510,7 @@ class Projectile {
 
         if (SHOOTVIVAL) {
             if (unit === player) {
-                player.health -= finalDamage;
-                spawnBurst(player.x, player.y, '#e74c3c', 10, 1, 3, 0.5, 1, 2, 4);
+                applyShootvivalPlayerDamage(finalDamage);
                 return;
             }
             if (unit.svType) {
@@ -355,35 +536,35 @@ class Projectile {
         }
         
         if (this.type === 'ezrealW' && unit instanceof Champion) {
-            // Sadece Şampiyonlara W yapışır (LoL Mantığı: W minyonlara çarpmaz, şampiyonlara çarpar)
+            // Sadece Åampiyonlara W yapÄ±ÅŸÄ±r (LoL MantÄ±ÄŸÄ±: W minyonlara Ã§arpmaz, ÅŸampiyonlara Ã§arpar)
             unit.wMarked = true;
             unit.wMarkTime = performance.now();
             spawnBurst(unit.x, unit.y, '#f1c40f', 10, 0.6, 2.2, 0.5, 0.9, 2, 3);
-            this.active = false; // Mermiyi yok et (içinden geçmesin)
+            this.active = false; // Mermiyi yok et (iÃ§inden geÃ§mesin)
         } else if (this.type === 'ezrealW' && unit instanceof Minion) {
-             // Minyonlara çarpmasın, içinden geçsin (LoL mantığı)
-             // Minyonlara hiç hasar vermesin veya etkileşime girmesin
+             // Minyonlara Ã§arpmasÄ±n, iÃ§inden geÃ§sin (LoL mantÄ±ÄŸÄ±)
+             // Minyonlara hiÃ§ hasar vermesin veya etkileÅŸime girmesin
         } else if (this.type !== 'ezrealW') {
             const wasAlive = unit.health > 0;
             unit.health -= finalDamage;
             
-            // Minyon Ölüm Kontrolü
+            // Minyon Ã–lÃ¼m KontrolÃ¼
             if (wasAlive && unit.health <= 0 && unit instanceof Minion) {
-                if (unit.team === 'red') { // Rakip minyon öldü (Bizim almamız lazımdı)
+                if (unit.team === 'red') { // Rakip minyon Ã¶ldÃ¼ (Bizim almamÄ±z lazÄ±mdÄ±)
                     if (this.owner instanceof Ezreal) {
                         score++;
                         scoreEl.innerText = score;
                     } else {
-                        // Kule veya minyonlar öldürdü, biz kaçırdık
+                        // Kule veya minyonlar Ã¶ldÃ¼rdÃ¼, biz kaÃ§Ä±rdÄ±k
                         missedCS++;
-                        if (missedCsEl) missedCsEl.innerText = MAX_MISSED_CS - missedCS;
+                        updateLivesDisplay();
                         if (missedCS >= MAX_MISSED_CS) {
-                            failReasonEl.innerText = "Çok fazla minyon kaçırdın!";
+                            failReasonEl.innerText = "Ã‡ok fazla minyon kaÃ§Ä±rdÄ±n!";
                             gameOverScreen.classList.remove('hidden');
                             gameRunning = false;
                         } else {
-                            // Uyarı efekti veya sesi eklenebilir
-                            spawnBurst(unit.x, unit.y, '#e74c3c', 20, 1, 4, 0.5, 1, 2, 5); // Kırmızı patlama
+                            // UyarÄ± efekti veya sesi eklenebilir
+                            spawnBurst(unit.x, unit.y, '#e74c3c', 20, 1, 4, 0.5, 1, 2, 5); // KÄ±rmÄ±zÄ± patlama
                         }
                     }
                 }
@@ -576,7 +757,7 @@ class Ezreal extends Champion {
     useQ(tx, ty) {
         const now = performance.now();
         if (now - this.skills.q.lastUsed >= this.skills.q.cd) {
-            projectiles.push(new Projectile(this.x, this.y, {x: tx, y: ty}, 100, '#81ecec', SPEEDS.ezrealQ, 'ezrealQ', this));
+            projectiles.push(new Projectile(this.x, this.y, {x: tx, y: ty}, 140, '#81ecec', SPEEDS.ezrealQ, 'ezrealQ', this));
             this.skills.q.lastUsed = now;
             this.updateSkillUI('q');
         }
@@ -627,18 +808,29 @@ class Ezreal extends Champion {
 
     updateSkillUI(key) {
         const skill = this.skills[key];
-        const overlay = document.querySelector(`#skill-${key} .cooldown-overlay`);
+        const skillEl = document.getElementById(`skill-${key}`);
+        if (!skillEl) return;
+        const overlay = skillEl.querySelector('.cooldown-overlay');
+        const textEl = skillEl.querySelector('.cooldown-text');
+        if (!overlay) return;
         overlay.style.height = '100%';
         
         const startTime = performance.now();
         const interval = setInterval(() => {
             const elapsed = performance.now() - startTime;
-            const percent = 100 - (elapsed / skill.cd * 100);
+            const remainingMs = Math.max(0, skill.cd - elapsed);
+            const percent = (remainingMs / skill.cd) * 100;
+            
             if (percent <= 0) {
                 overlay.style.height = '0%';
+                if (textEl) textEl.innerText = '';
                 clearInterval(interval);
             } else {
                 overlay.style.height = percent + '%';
+                if (textEl) {
+                    const seconds = (remainingMs / 1000).toFixed(1);
+                    textEl.innerText = seconds;
+                }
             }
         }, 50);
     }
@@ -648,7 +840,7 @@ class Caitlyn extends Champion {
     constructor(x, y) {
         super('Caitlyn', x, y, '#9b59b6', 'red');
         this.range = 300; // Menzil Ezreal'dan biraz az
-        this.speed = 180; // Rakip daha yavaş (Orijinal: 250)
+        this.speed = 180; // Rakip daha yavaÅŸ (Orijinal: 250)
         this.skills = {
             q: { cd: 10000, lastUsed: -10000 }
         };
@@ -664,12 +856,12 @@ class Caitlyn extends Champion {
         const allyMinions = minions.filter(m => m.team === 'red');
         const distToEz = getDistance(this.x, this.y, player.x, player.y);
 
-        // Hareket Hedefi Belirleme (Öncelikli)
+        // Hareket Hedefi Belirleme (Ã–ncelikli)
         let moveTargetX = this.x;
         let moveTargetY = this.y;
         let actionTaken = false;
 
-        // 1. Skill Dodge (Yüksek Öncelik)
+        // 1. Skill Dodge (YÃ¼ksek Ã–ncelik)
         let needsDodge = false;
         projectiles.forEach(p => {
             if (p.active && (p.type === 'ezrealQ' || p.type === 'ezrealW' || p.type === 'ezrealE') && p.owner === player) {
@@ -677,12 +869,12 @@ class Caitlyn extends Champion {
                 if (dist < 200) { // Biraz daha erken fark etsin
                     const angleToMe = Math.atan2(this.y - p.y, this.x - p.x);
                     let angleDiff = angleToMe - p.angle;
-                    // Açıyı normalize et (-PI to PI)
+                    // AÃ§Ä±yÄ± normalize et (-PI to PI)
                     while (angleDiff > Math.PI) angleDiff -= 2 * Math.PI;
                     while (angleDiff < -Math.PI) angleDiff += 2 * Math.PI;
                     angleDiff = Math.abs(angleDiff);
 
-                    if (angleDiff < 0.6 && Math.random() < 0.04) { // %4 şansla tepki verir (Daha da yavaşladı)
+                    if (angleDiff < 0.6 && Math.random() < 0.04) { // %4 ÅŸansla tepki verir (Daha da yavaÅŸladÄ±)
                         needsDodge = true;
                         const dodgeDir = Math.random() < 0.5 ? 1 : -1;
                         moveTargetX = this.x + Math.cos(p.angle + Math.PI/2 * dodgeDir) * 100;
@@ -693,12 +885,12 @@ class Caitlyn extends Champion {
             }
         });
 
-        // 2. Güvenli Pozisyon Alma (Safe Positioning) - Eğer dodge gerekmiyorsa
+        // 2. GÃ¼venli Pozisyon Alma (Safe Positioning) - EÄŸer dodge gerekmiyorsa
         if (!needsDodge) {
             let bestMinion = null;
             let minDistToEz = Infinity;
             
-            // Ezreal'a en yakın ama arkasında durabileceğim minyonu bul
+            // Ezreal'a en yakÄ±n ama arkasÄ±nda durabileceÄŸim minyonu bul
             allyMinions.forEach(m => {
                 const d = getDistance(m.x, m.y, player.x, player.y);
                 if (d < minDistToEz) {
@@ -708,25 +900,25 @@ class Caitlyn extends Champion {
             });
 
             if (bestMinion) {
-                // Minyonun arkasında, Ezreal'dan uzak tarafta dur
+                // Minyonun arkasÄ±nda, Ezreal'dan uzak tarafta dur
                 const angleFromEz = Math.atan2(bestMinion.y - player.y, bestMinion.x - player.x);
                 moveTargetX = bestMinion.x + Math.cos(angleFromEz) * 80;
                 moveTargetY = bestMinion.y + Math.sin(angleFromEz) * 80;
                 
-                // Eğer minyon yoksa veya safe zone dışındaysa düzelt
+                // EÄŸer minyon yoksa veya safe zone dÄ±ÅŸÄ±ndaysa dÃ¼zelt
                 const safeZoneX = canvas.width / 2 + 50;
                 if (moveTargetX < safeZoneX) moveTargetX = safeZoneX;
                 actionTaken = true;
             } else {
-                 // Hiç minyon yoksa kule altına (geriye) kaç
+                 // HiÃ§ minyon yoksa kule altÄ±na (geriye) kaÃ§
                  moveTargetX = canvas.width - 150;
                  moveTargetY = canvas.height / 2;
                  actionTaken = true;
             }
         }
 
-        // 3. Farm ve Trade Mantığı (Saldırı)
-        // Hareket hedefi belirlense bile, saldırı menzilindeyse saldırabilir
+        // 3. Farm ve Trade MantÄ±ÄŸÄ± (SaldÄ±rÄ±)
+        // Hareket hedefi belirlense bile, saldÄ±rÄ± menzilindeyse saldÄ±rabilir
         let lastHitTarget = null;
         let closestMinion = null;
         let closestMinionDist = Infinity;
@@ -742,9 +934,9 @@ class Caitlyn extends Champion {
             }
         });
 
-        // Q Kullanımı
+        // Q KullanÄ±mÄ±
         if (now - this.skills.q.lastUsed >= this.skills.q.cd) {
-            if (distToEz < this.range + 140 && Math.random() < 0.02) { // %2 şansla her karede dener (agresif değil)
+            if (distToEz < this.range + 140 && Math.random() < 0.02) { // %2 ÅŸansla her karede dener (agresif deÄŸil)
                 projectiles.push(new Projectile(this.x, this.y, {x: player.x, y: player.y}, 120, '#d63031', SPEEDS.caitlynQ, 'caitlynQ', this));
                 this.skills.q.lastUsed = now;
             } else if (enemyMinions.length > 2) {
@@ -761,16 +953,16 @@ class Caitlyn extends Champion {
             }
         }
 
-        // Düz Vuruş
+        // DÃ¼z VuruÅŸ
         if (lastHitTarget) {
-            // Last hit yapabiliyorsak yapalım
+            // Last hit yapabiliyorsak yapalÄ±m
             if (getDistance(this.x, this.y, lastHitTarget.x, lastHitTarget.y) <= this.range) {
                 if (now - this.lastAttackTime > 1000 / this.attackSpeed) {
                     projectiles.push(new Projectile(this.x, this.y, lastHitTarget, this.damage, this.color, 7, 'basic', this));
                     this.lastAttackTime = now;
                 }
             } else {
-                // Menzil dışındaysa ve dodge yapmıyorsak ona yaklaş
+                // Menzil dÄ±ÅŸÄ±ndaysa ve dodge yapmÄ±yorsak ona yaklaÅŸ
                 if (!needsDodge) {
                     moveTargetX = lastHitTarget.x + 150; // Biraz uzakta dur
                     moveTargetY = lastHitTarget.y;
@@ -786,7 +978,7 @@ class Caitlyn extends Champion {
             }
         }
 
-        // Eğer hiçbir aksiyon alınmadıysa (dodge yok, minyon yok), idle gez
+        // EÄŸer hiÃ§bir aksiyon alÄ±nmadÄ±ysa (dodge yok, minyon yok), idle gez
         if (!actionTaken && !closestMinion) {
              if (Math.random() < 0.01) {
                 moveTargetX = canvas.width * 0.7 + Math.random() * 120;
@@ -798,12 +990,12 @@ class Caitlyn extends Champion {
              }
         }
 
-        // Sınır Kontrolü (Tekrar)
+        // SÄ±nÄ±r KontrolÃ¼ (Tekrar)
         const safeZoneLimit = canvas.width / 2 + 60;
         if (moveTargetX < safeZoneLimit) moveTargetX = safeZoneLimit;
 
-        // Hedefi Güncelle
-        // Yumuşak geçiş yerine direkt atama yapalım ki tepki versin
+        // Hedefi GÃ¼ncelle
+        // YumuÅŸak geÃ§iÅŸ yerine direkt atama yapalÄ±m ki tepki versin
         this.targetX = moveTargetX;
         this.targetY = moveTargetY;
     }
@@ -836,7 +1028,7 @@ class Minion {
         const enemyMinions = minions.filter(m => m.team !== this.team);
         const enemyChamp = (this.team === 'blue') ? enemy : player;
 
-        // 1. Önce düşman minyonlarını ara (Minyon Önceliği)
+        // 1. Ã–nce dÃ¼ÅŸman minyonlarÄ±nÄ± ara (Minyon Ã–nceliÄŸi)
         enemyMinions.forEach(t => {
             const dist = getDistance(this.x, this.y, t.x, t.y);
             if (dist < nearestDist) {
@@ -845,10 +1037,10 @@ class Minion {
             }
         });
 
-        // 2. Eğer minyon yoksa, şampiyonu kontrol et (Menzil kontrolüyle)
+        // 2. EÄŸer minyon yoksa, ÅŸampiyonu kontrol et (Menzil kontrolÃ¼yle)
         if (!potentialTarget) {
             const dist = getDistance(this.x, this.y, enemyChamp.x, enemyChamp.y);
-            // Sadece yakındaysa (600 birim) şampiyona odaklan
+            // Sadece yakÄ±ndaysa (600 birim) ÅŸampiyona odaklan
             if (dist < 600) {
                 potentialTarget = enemyChamp;
             }
@@ -868,7 +1060,7 @@ class Minion {
 
             if (dist > attackDist) {
                 const angle = Math.atan2(this.target.y - this.y, this.target.x - this.x);
-                const moveStep = this.speed * (deltaSeconds * 60);
+                const moveStep = this.speed * deltaSeconds;
                 this.x += Math.cos(angle) * moveStep;
                 this.y += Math.sin(angle) * moveStep;
             } else {
@@ -917,7 +1109,11 @@ function restartGame() {
     gameRunning = true;
     score = 0;
     missedCS = 0;
-    if (missedCsEl) missedCsEl.innerText = MAX_MISSED_CS;
+    nextLifeLossAt = 0;
+    runElapsedMs = 0;
+    shootvivalRunFinalized = false;
+    updateLivesDisplay();
+    updateRunTimerDisplay();
     scoreEl.innerText = score;
     minions = [];
     projectiles = [];
@@ -933,16 +1129,18 @@ function restartGame() {
     enemy.y = canvas.height / 2;
     enemy.targetX = enemy.x;
     enemy.targetY = enemy.y;
+    failReasonEl.innerText = '';
+    gameOverScreen.classList.add('hidden');
     
     if (SHOOTVIVAL) {
         document.getElementById('level-select-screen').classList.remove('hidden');
         gameRunning = false;
+        renderGlobalScoreboard();
     } else {
         spawnWave();
         lastSpawnTime = performance.now();
         lastFrameTime = performance.now();
         accumulatorSeconds = 0;
-        gameOverScreen.classList.add('hidden');
         const btn = document.querySelector('#game-over-screen button');
         if(btn) btn.style.display = 'block';
         requestAnimationFrame(gameLoop);
@@ -950,6 +1148,7 @@ function restartGame() {
 }
 
 function startShootvival(selectedLvl) {
+    ensurePlayerName();
     document.getElementById('level-select-screen').classList.add('hidden');
     svStart(selectedLvl);
 }
@@ -964,9 +1163,9 @@ function svStart(selectedLvl) {
     player.speed = SPEEDS.player;
     player.maxHealth = 400;
     player.health = player.maxHealth;
-    player.attackSpeed = 1.30; // 1.30 saldırı hızı
+    player.attackSpeed = 1.30; // 1.30 saldÄ±rÄ± hÄ±zÄ±
     
-    // UI Güncelleme
+    // UI GÃ¼ncelleme
     const asEl = document.getElementById('as-value');
     if (asEl) asEl.innerText = player.attackSpeed.toFixed(2);
     
@@ -976,18 +1175,28 @@ function svStart(selectedLvl) {
     pendingAttackTarget = null;
     score = 0;
     missedCS = 0;
-    if (missedCsEl) missedCsEl.innerText = MAX_MISSED_CS - missedCS;
+    nextLifeLossAt = 0;
+    runElapsedMs = 0;
+    shootvivalRunFinalized = false;
+    updateLivesDisplay();
     scoreEl.innerText = score;
     
     level = selectedLvl;
     const cfg = SV_LEVELS[level - 1];
     
     levelStartTime = performance.now();
+    updateRunTimerDisplay(levelStartTime);
     svMinionSpawnAt = levelStartTime + 1000;
     svFioraSpawnAt = levelStartTime + 5000;
     svEzrealSpawnAt = levelStartTime + 3000;
     svAhriSpawnAt = levelStartTime + 8000;
+    svBrandSpawnAt = levelStartTime + 12000; // Brand biraz daha geç başlasın
     
+    // Skill Ayarları
+    player.skills = {
+        q: { cd: 2000, lastUsed: -2000 }
+    };
+
     gameRunning = true;
     gameOverScreen.classList.add('hidden');
     lastFrameTime = performance.now();
@@ -1000,29 +1209,49 @@ function svSpawn(kind, timestamp) {
     const isFiora = kind === 'fiora';
     const isEzreal = kind === 'ezreal';
     const isAhri = kind === 'ahri';
+    const isBrand = kind === 'brand';
     
-    // Ahri daha yakında spawn olur
+    // Ahri Q atabileceÄŸi menzilin hemen dÄ±ÅŸÄ±nda doÄŸar (YÃ¼rÃ¼mesi iÃ§in)
     let R = cfg.playAreaRadius;
-    if (isAhri) R = 220; 
+    if (isAhri) R = 550 * scaleFactor; // Ã–lÃ§eklendi
+    if (isEzreal) R = 600 * scaleFactor; // Ezreal her zaman uzakta doÄŸar (Daha rahat dodge)
+    if (isBrand) R = 700 * scaleFactor; // Brand en uzakta doÄŸar
     
-    const a = Math.random() * Math.PI * 2;
-    const x = svCenter.x + Math.cos(a) * R;
-    const y = svCenter.y + Math.sin(a) * R;
+    let a = Math.random() * Math.PI * 2;
+    let x = svCenter.x + Math.cos(a) * R;
+    let y = svCenter.y + Math.sin(a) * R;
+
+    if (isEzreal) {
+        const minDist = EZREAL_MIN_SPAWN_DISTANCE * scaleFactor;
+        let attempts = 0;
+        while (getDistance(x, y, player.x, player.y) < minDist && attempts < 18) {
+            a = Math.random() * Math.PI * 2;
+            x = svCenter.x + Math.cos(a) * R;
+            y = svCenter.y + Math.sin(a) * R;
+            attempts++;
+        }
+        if (getDistance(x, y, player.x, player.y) < minDist) {
+            const playerAngle = Math.atan2(player.y - svCenter.y, player.x - svCenter.x);
+            const safeAngle = playerAngle + Math.PI;
+            x = svCenter.x + Math.cos(safeAngle) * R;
+            y = svCenter.y + Math.sin(safeAngle) * R;
+        }
+    }
     
     const unit = {
         svType: kind,
         x,
         y,
-        radius: isFiora ? 26 : (isEzreal || isAhri ? 20 : 16),
-        maxHealth: isFiora ? 210 : 140,
-        health: isFiora ? 210 : 140,
+        radius: isFiora ? 26 : (isEzreal || isAhri || isBrand ? 20 : 16),
+        maxHealth: isFiora ? 210 : (isEzreal || isAhri ? 1 : 140),
+        health: isFiora ? 210 : (isEzreal || isAhri ? 1 : 140),
         speed: 0,
-        color: isFiora ? '#8e44ad' : (isEzreal ? '#ff7675' : (isAhri ? '#fd79a8' : '#e74c3c')),
+        color: isFiora ? '#8e44ad' : (isEzreal ? '#ff7675' : (isAhri ? '#fd79a8' : (isBrand ? '#ff5733' : '#e74c3c'))),
         lastAttackTime: 0,
         attackInterval: 1000 / 0.9,
         isAttacking: false,
         hasFired: false,
-        spawnTimestamp: timestamp, // Spawn zamanını kaydet
+        spawnTimestamp: timestamp, // Spawn zamanÄ±nÄ± kaydet
         draw() {
             ctx.save();
             ctx.beginPath();
@@ -1030,7 +1259,7 @@ function svSpawn(kind, timestamp) {
             ctx.fillStyle = this.color;
             ctx.fill();
             ctx.strokeStyle = 'white';
-            ctx.lineWidth = isEzreal || isAhri ? 3 : 1;
+            ctx.lineWidth = isEzreal || isAhri || isBrand ? 3 : 1;
             ctx.stroke();
 
             if (isFiora) {
@@ -1066,52 +1295,110 @@ function svSpawn(kind, timestamp) {
             const dist = Math.hypot(dx, dy);
             
             if (isEzreal) {
-                // Reaksiyon süresi kontrolü
+                // Reaksiyon sÃ¼resi kontrolÃ¼
                 if (currentTimestamp - this.spawnTimestamp < cfg.reactionDelay) return;
 
                 if (!this.hasFired) {
-                    projectiles.push(new Projectile(this.x, this.y, { x: player.x, y: player.y }, 100, '#ff7675', SPEEDS.ezrealQ, 'ezrealQ', svAttackerOwner));
+                    projectiles.push(new Projectile(this.x, this.y, { x: player.x, y: player.y }, 100, '#ff7675', SPEEDS.ezrealQ, 'ezrealQ', svAttackerOwner)); 
                     this.hasFired = true;
-                    setTimeout(() => { this.health = 0; }, 100); // 1 Q atıp yok olur
+                    setTimeout(() => { this.health = 0; }, 100); 
+                }
+                return;
+            }
+
+            if (isBrand) {
+                // Reaksiyon sÃ¼resi kontrolÃ¼
+                if (currentTimestamp - this.spawnTimestamp < cfg.reactionDelay) return;
+
+                if (!this.hasFired) {
+                    const targetX = player.x;
+                    const targetY = player.y;
+                    const wRadius = 100 * scaleFactor;
+                    const delay = 1200; // 1.2 saniye patlama gecikmesi
+                    const spawnTime = currentTimestamp;
+
+                    // Brand W gÃ¶rsel efekti (Ã¶n izleme dairesi)
+                    const indicator = {
+                        active: true,
+                        draw() {
+                            const elapsed = performance.now() - spawnTime;
+                            const progress = Math.min(1, elapsed / delay);
+                            const red = 255;
+                            const green = Math.round(255 - progress * 220);
+                            const blue = Math.round(255 - progress * 220);
+                            const alpha = 0.2 + progress * 0.45;
+                            const pulse = 1 + Math.sin(performance.now() / 60) * 0.05;
+                            ctx.save();
+                            ctx.beginPath();
+                            ctx.arc(targetX, targetY, wRadius * pulse, 0, Math.PI * 2);
+                            ctx.fillStyle = `rgba(${red}, ${green}, ${blue}, ${alpha})`;
+                            ctx.fill();
+                            ctx.strokeStyle = `rgba(255, ${Math.max(0, green - 30)}, ${Math.max(0, blue - 30)}, 0.95)`;
+                            ctx.lineWidth = 3;
+                            ctx.setLineDash([8, 6]);
+                            ctx.stroke();
+                            ctx.beginPath();
+                            ctx.arc(targetX, targetY, wRadius * (0.4 + progress * 0.4), 0, Math.PI * 2);
+                            ctx.strokeStyle = `rgba(255, 255, 255, ${0.8 - progress * 0.5})`;
+                            ctx.lineWidth = 2;
+                            ctx.stroke();
+                            ctx.restore();
+                        },
+                        update() {
+                            if (performance.now() - spawnTime >= delay) {
+                                // Patlama
+                                spawnBurst(targetX, targetY, '#ffffff', 10, 1.5, 4.5, 0.5, 1.0, 2, 5);
+                                spawnBurst(targetX, targetY, '#ff8b73', 22, 2.0, 6.0, 0.8, 1.5, 3, 8);
+                                spawnBurst(targetX, targetY, '#d63031', 28, 2.4, 7.0, 0.9, 1.7, 3, 9);
+                                const distToPlayer = getDistance(player.x, player.y, targetX, targetY);
+                                if (distToPlayer < wRadius + player.radius) {
+                                    applyShootvivalPlayerDamage(60);
+                                }
+                                this.active = false;
+                            }
+                        }
+                    };
+                    particles.push(indicator);
+                    this.hasFired = true;
+                    setTimeout(() => { this.health = 0; }, 200); 
                 }
                 return;
             }
 
             if (isAhri) {
-                // Reaksiyon süresi kontrolü
+                // Reaksiyon sÃ¼resi kontrolÃ¼
                 if (currentTimestamp - this.spawnTimestamp < cfg.reactionDelay) return;
 
                 if (!this.hasFired) {
-                    const step = this.speed * (dt * 60);
+                    const step = this.speed * dt; // dt bazlÄ± hareket
                     this.x += (dx / dist) * step;
                     this.y += (dy / dist) * step;
-                    if (dist < 400) { // Daha uzaktan (menzile girince)
-                        const orb = new Projectile(this.x, this.y, { x: player.x, y: player.y }, 80, '#fd79a8', 14, 'orb', svAttackerOwner); // Hız 8 -> 14 yapıldı
-                        orb.maxTravel = 450; // Menzil ciddi oranda artırıldı (LoL Ahri Q gibi)
+                    if (dist < 400 * scaleFactor) { 
+                        const orb = new Projectile(this.x, this.y, { x: player.x, y: player.y }, 80, '#fd79a8', AHRI_ORB_SPEED, 'orb', svAttackerOwner);
+                        orb.maxTravel = 450 * scaleFactor; 
                         projectiles.push(orb);
                         this.hasFired = true;
-                        setTimeout(() => { this.health = 0; }, 500); // Q atınca biraz bekleyip yok olur
+                        setTimeout(() => { this.health = 0; }, 500); 
                     }
                 }
                 return;
             }
 
-            const attackRange = this.radius + player.radius + 15;
+            const attackRange = (this.radius + player.radius + 15) * scaleFactor;
             if (dist > attackRange) {
-                const step = this.speed * (dt * 60);
+                const step = this.speed * dt; // dt bazlÄ± hareket
                 this.x += (dx / dist) * step;
                 this.y += (dy / dist) * step;
                 this.isAttacking = false;
             } else {
-                // Fiora ve Minion için ortak saldırı mantığı
+                // Fiora ve Minion iÃ§in ortak saldÄ±rÄ± mantÄ±ÄŸÄ±
                 this.isAttacking = true;
                 const now = currentTimestamp;
                 if (now - this.lastAttackTime > this.attackInterval) {
                     const damage = this.svType === 'fiora' ? 40 : 20;
-                    player.health -= damage;
-                    spawnBurst(player.x, player.y, '#e74c3c', 8, 1, 3, 0.4, 0.8, 2, 4);
+                    applyShootvivalPlayerDamage(damage, now);
                     this.lastAttackTime = now;
-                    this.health = 0; // VURUNCA DİREKT YOK OLUR
+                    this.health = 0; // VURUNCA DÄ°REKT YOK OLUR
                     spawnBurst(this.x, this.y, this.color, 10, 0.5, 2, 0.5, 1, 2, 4);
                 }
             }
@@ -1146,6 +1433,11 @@ function svUpdate(dt, timestamp) {
         svAhriSpawnAt = timestamp + cfg.ahriInterval;
     }
 
+    if (level === 3 && timestamp >= svBrandSpawnAt) {
+        svSpawn('brand', timestamp);
+        svBrandSpawnAt = timestamp + cfg.brandInterval;
+    }
+
     svUnits.forEach(u => {
         if (u.svType === 'fiora') u.speed = cfg.fioraSpeed;
         else if (u.svType === 'minion') u.speed = cfg.minionSpeed;
@@ -1158,9 +1450,7 @@ function svUpdate(dt, timestamp) {
     svUnits = svUnits.filter(u => u.health > 0);
 
     if (player.health <= 0) {
-        failReasonEl.innerText = "Vuruldun!";
-        gameOverScreen.classList.remove('hidden');
-        gameRunning = false;
+        finalizeShootvivalRun('Vuruldun!', timestamp);
         return;
     }
 
@@ -1169,12 +1459,22 @@ function svUpdate(dt, timestamp) {
             clearAttackOrder();
         } else {
             const distToTarget = getDistance(player.x, player.y, pendingAttackTarget.x, pendingAttackTarget.y);
-            if (distToTarget <= player.range + pendingAttackTarget.radius) {
+            const inRange = distToTarget <= player.range + (pendingAttackTarget.radius || 0);
+            
+            if (inRange) {
                 const now = performance.now();
                 if (now - player.lastAttackTime > 1000 / player.attackSpeed) {
-                    projectiles.push(new Projectile(player.x, player.y, pendingAttackTarget, player.damage, player.color, 7, 'basic', player));
+                    projectiles.push(new Projectile(player.x, player.y, pendingAttackTarget, player.damage, player.color, SPEEDS.basicAttack, 'basic', player));
                     player.lastAttackTime = now;
+                    // Bir kere vurduktan sonra dur (sonsuza dek vurmasÄ±n)
+                    clearAttackOrder();
+                    player.targetX = player.x;
+                    player.targetY = player.y;
                 }
+            } else {
+                // Menzil dÄ±ÅŸÄ±ndaysa hedefe doÄŸru yÃ¼rÃ¼
+                player.targetX = pendingAttackTarget.x;
+                player.targetY = pendingAttackTarget.y;
             }
         }
     }
@@ -1201,7 +1501,7 @@ function updateStep(dt, timestamp) {
         if (!player.isDead) {
             player.isDead = true;
             player.respawnTime = performance.now() + 5000;
-            failReasonEl.innerText = "Öldün! 5 saniye sonra doğacaksın...";
+            failReasonEl.innerText = "Ã–ldÃ¼n! 5 saniye sonra doÄŸacaksÄ±n...";
             gameOverScreen.classList.remove('hidden');
             const btn = document.querySelector('#game-over-screen button');
             if(btn) btn.style.display = 'none';
@@ -1269,6 +1569,7 @@ function gameLoop(timestamp) {
     minions = minions.filter(m => m.health > 0);
     projectiles = projectiles.filter(p => p.active);
     particles = particles.filter(p => p.active);
+    updateRunTimerDisplay(timestamp);
 
     draw();
     requestAnimationFrame(gameLoop);
@@ -1314,7 +1615,9 @@ function draw() {
 // Input Handlers
 window.addEventListener('keydown', (e) => {
     if (isBindingKey || !gameRunning || player.isDead) return;
-    if (!SHOOTVIVAL) {
+    if (SHOOTVIVAL) {
+        if (e.code === 'KeyQ') player.useQ(mouseX, mouseY);
+    } else {
         if (e.code === 'KeyQ') player.useQ(mouseX, mouseY);
         if (e.code === 'KeyW') player.useW(mouseX, mouseY);
         if (e.code === 'KeyE') player.useE(mouseX, mouseY);
@@ -1386,6 +1689,11 @@ window.addEventListener('click', (e) => {
 
 window.addEventListener('contextmenu', e => e.preventDefault());
 
+playerDisplayName = loadPlayerName();
+updateLivesDisplay();
+updateRunTimerDisplay();
+renderGlobalScoreboard();
+
 if (SHOOTVIVAL) {
     gameRunning = false;
     document.getElementById('level-select-screen').classList.remove('hidden');
@@ -1393,3 +1701,4 @@ if (SHOOTVIVAL) {
     spawnWave();
     requestAnimationFrame(gameLoop);
 }
+
