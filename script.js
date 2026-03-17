@@ -66,6 +66,7 @@ let projectiles = [];
 let particles = [];
 let minions = [];
 let pendingAttackTarget = null;
+let attackMoveTarget = null;
 
 const SHOOTVIVAL = true;
 let level = 1;
@@ -1454,6 +1455,31 @@ function svUpdate(dt, timestamp) {
         return;
     }
 
+    if (!pendingAttackTarget && attackMoveTarget) {
+        let target = null;
+        let minDist = Infinity;
+        svUnits.forEach(u => {
+            if (!u || u.health <= 0) return;
+            const d = getDistance(player.x, player.y, u.x, u.y);
+            if (d <= player.range + (u.radius || 20) && d < minDist) {
+                minDist = d;
+                target = u;
+            }
+        });
+        if (target) {
+            setAttackOrder(target);
+            attackMoveTarget = null;
+        } else {
+            player.targetX = attackMoveTarget.x;
+            player.targetY = attackMoveTarget.y;
+            if (getDistance(player.x, player.y, attackMoveTarget.x, attackMoveTarget.y) < 10) {
+                attackMoveTarget = null;
+                player.targetX = player.x;
+                player.targetY = player.y;
+            }
+        }
+    }
+
     if (pendingAttackTarget) {
         if (!pendingAttackTarget.health || pendingAttackTarget.health <= 0) {
             clearAttackOrder();
@@ -1526,6 +1552,31 @@ function updateStep(dt, timestamp) {
     }
 
     if (!player.isDead) {
+        if (!pendingAttackTarget && attackMoveTarget) {
+            let target = null;
+            let minDist = Infinity;
+            const pool = [...minions.filter(m => m.team === 'red'), enemy];
+            pool.forEach(u => {
+                if (!u || u.health <= 0) return;
+                const d = getDistance(player.x, player.y, u.x, u.y);
+                if (d <= player.range + (u.radius || 20) && d < minDist) {
+                    minDist = d;
+                    target = u;
+                }
+            });
+            if (target) {
+                setAttackOrder(target);
+                attackMoveTarget = null;
+            } else {
+                player.targetX = attackMoveTarget.x;
+                player.targetY = attackMoveTarget.y;
+                if (getDistance(player.x, player.y, attackMoveTarget.x, attackMoveTarget.y) < 10) {
+                    attackMoveTarget = null;
+                    player.targetX = player.x;
+                    player.targetY = player.y;
+                }
+            }
+        }
         if (pendingAttackTarget) {
             if (!pendingAttackTarget.health || pendingAttackTarget.health <= 0) {
                 clearAttackOrder();
@@ -1625,6 +1676,7 @@ window.addEventListener('keydown', (e) => {
     if (e.code === 'KeyS') {
         isAttackMode = false;
         clearAttackOrder();
+        attackMoveTarget = null;
         player.targetX = player.x;
         player.targetY = player.y;
     }
@@ -1642,6 +1694,7 @@ window.addEventListener('mousedown', (e) => {
     if (e.button === 2) {
         isAttackMode = false;
         clearAttackOrder();
+        attackMoveTarget = null;
         let target = null;
         const pool = SHOOTVIVAL ? svUnits : [...minions.filter(m => m.team === 'red'), enemy];
         pool.forEach(u => {
@@ -1679,7 +1732,9 @@ window.addEventListener('click', (e) => {
 
         if (target) {
             setAttackOrder(target);
+            attackMoveTarget = null;
         } else {
+            attackMoveTarget = { x: e.clientX, y: e.clientY };
             player.targetX = e.clientX;
             player.targetY = e.clientY;
         }
@@ -1701,4 +1756,3 @@ if (SHOOTVIVAL) {
     spawnWave();
     requestAnimationFrame(gameLoop);
 }
-
